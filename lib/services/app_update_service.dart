@@ -198,10 +198,10 @@ class AppUpdateService {
 
       bool isNewer = false;
       final semverCmp = _compareSemver(tagName, installedVersion);
-      if (remoteSize > 0 && installedSize > 0 && remoteSize == installedSize) {
-        isNewer = false;
-      } else if (semverCmp > 0) {
+      if (semverCmp > 0) {
         isNewer = true;
+      } else if (remoteSize > 0 && installedSize > 0 && remoteSize == installedSize) {
+        isNewer = false;
       } else if (remoteSize > 0 && installedSize > 0) {
         if (remoteLastModified != null && installedUpdateMs > 0) {
           isNewer = remoteLastModified.millisecondsSinceEpoch >=

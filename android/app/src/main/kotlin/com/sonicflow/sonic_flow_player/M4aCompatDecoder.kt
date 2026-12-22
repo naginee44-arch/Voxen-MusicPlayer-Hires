@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.util.Log
 import com.beatofthedrum.alacdecoder.AlacContext
+import com.beatofthedrum.alacdecoder.AlacPacketBridge
 import com.beatofthedrum.alacdecoder.AlacUtils
 import java.io.BufferedOutputStream
 import java.io.File
@@ -91,7 +92,7 @@ object M4aCompatDecoder {
         if (!force && !needsCompatDecode(inputPath)) return inputPath
 
         val cacheDir = File(context.cacheDir, "voxen_compat").apply { mkdirs() }
-        val key = "${inputPath}_${srcFile.lastModified()}_${srcFile.length()}".hashCode().toUInt().toString(16)
+        val key = "${inputPath}_${srcFile.lastModified()}_${srcFile.length()}_v2".hashCode().toUInt().toString(16)
         val outFile = File(cacheDir, "compat_$key.wav")
         if (outFile.exists() && outFile.length() > 44) {
             return outFile.absolutePath
@@ -132,6 +133,12 @@ object M4aCompatDecoder {
     }
 
     private fun decodeAlacToWav(srcFile: File, dstFile: File): Boolean {
+        // Primary path: Android MediaExtractor demuxer + pure-Java AlacPacketBridge
+        // Handles modern Apple Music / iTunes / 1.5MB-cover-art / iso5 / hlsf / cmfc .m4a ALAC files!
+        if (decodeAlacViaMediaExtractor(srcFile.absolutePath, dstFile)) {
+            return true
+        }
+        // Fallback path: jald's built-in QuickTime demuxer (in case MediaExtractor fails on legacy .m4a)
         var ac: AlacContext? = null
         var fos: BufferedOutputStream? = null
         return try {
@@ -203,6 +210,112 @@ object M4aCompatDecoder {
         } finally {
             try { fos?.close() } catch (_: Exception) {}
             try { if (ac != null) AlacUtils.AlacCloseFile(ac) } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Demuxes ALAC packets with Android's native [MediaExtractor] (which parses all modern
+     * Apple Music / iTunes MP4 boxes cleanly) and decodes each frame with [AlacPacketBridge].
+     */
+    private fun decodeAlacViaMediaExtractor(inputPath: String, dstFile: File): Boolean {
+        val extractor = MediaExtractor()
+        var fos: BufferedOutputStream? = null
+        return try {
+            extractor.setDataSource(inputPath)
+            var audioTrackIndex = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                val mime = (f.getString(MediaFormat.KEY_MIME) ?: "").lowercase()
+                if (mime.contains("alac")) {
+                    audioTrackIndex = i
+                    format = f
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || format == null) return false
+
+            val csd = format.getByteBuffer("csd-0") ?: return false
+            val cookie = ByteArray(csd.remaining())
+            csd.duplicate().get(cookie)
+
+            val bridge = AlacPacketBridge.fromMagicCookie(cookie) ?: return false
+            extractor.selectTrack(audioTrackIndex)
+
+            val outBits = if (bridge.bitsPerSample == 24 || bridge.bytesPerSample == 3) 24 else 16
+            val outBytesPerSample = outBits / 8
+
+            fos = BufferedOutputStream(FileOutputStream(dstFile), 65536)
+            fos.write(ByteArray(44))
+
+            val readBuf = ByteBuffer.allocate(262144)
+            var packetArr = ByteArray(262144)
+            val dstSamples = IntArray((bridge.maxSamplesPerFrame * bridge.channels * 4).coerceAtLeast(73728))
+            var outBuf = ByteArray(dstSamples.size * 3)
+            var totalPcmBytes = 0L
+
+            while (true) {
+                readBuf.clear()
+                var sampleSize = extractor.readSampleData(readBuf, 0)
+                if (sampleSize < 0) break
+                if (sampleSize == 0) {
+                    if (!extractor.advance()) break
+                    continue
+                }
+                if (packetArr.size < sampleSize) {
+                    packetArr = ByteArray(sampleSize)
+                }
+                readBuf.position(0)
+                readBuf.get(packetArr, 0, sampleSize)
+
+                val bytesUnpacked = bridge.decodeFrame(packetArr, dstSamples)
+                if (bytesUnpacked > 0) {
+                    val sampleCount = bytesUnpacked / bridge.bytesPerSample
+                    val neededBytes = sampleCount * outBytesPerSample
+                    if (outBuf.size < neededBytes) outBuf = ByteArray(neededBytes)
+
+                    var w = 0
+                    if (outBytesPerSample == 3) {
+                        for (i in 0 until sampleCount) {
+                            val s = dstSamples[i]
+                            outBuf[w++] = (s and 0xFF).toByte()
+                            outBuf[w++] = ((s ushr 8) and 0xFF).toByte()
+                            outBuf[w++] = ((s ushr 16) and 0xFF).toByte()
+                        }
+                    } else if (bridge.bytesPerSample == 1) {
+                        for (i in 0 until sampleCount) {
+                            val s = dstSamples[i] shl 8
+                            outBuf[w++] = (s and 0xFF).toByte()
+                            outBuf[w++] = ((s ushr 8) and 0xFF).toByte()
+                        }
+                    } else {
+                        for (i in 0 until sampleCount) {
+                            val s = dstSamples[i]
+                            outBuf[w++] = (s and 0xFF).toByte()
+                            outBuf[w++] = ((s ushr 8) and 0xFF).toByte()
+                        }
+                    }
+                    fos.write(outBuf, 0, neededBytes)
+                    totalPcmBytes += neededBytes
+                }
+
+                if (!extractor.advance()) break
+            }
+
+            fos.flush()
+            fos.close()
+            fos = null
+
+            if (totalPcmBytes <= 0L) return false
+            writeWavHeader(dstFile, bridge.sampleRate, bridge.channels, outBits, totalPcmBytes)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "MediaExtractor ALAC decode failed: ${e.message}")
+            try { dstFile.delete() } catch (_: Exception) {}
+            false
+        } finally {
+            try { fos?.close() } catch (_: Exception) {}
+            try { extractor.release() } catch (_: Exception) {}
         }
     }
 

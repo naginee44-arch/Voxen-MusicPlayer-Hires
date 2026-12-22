@@ -744,65 +744,35 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
                                     color: AppTheme.textSecondary),
                               ),
                             )
-                          : (visibleTracks.isNotEmpty && !_isMultiSelect)
-                              ? Column(
-                                  children: [
-                                    if (subfolders.isNotEmpty)
-                                      ConstrainedBox(
-                                        constraints: BoxConstraints(
-                                          maxHeight: subfolders.length == 1
-                                              ? 82
-                                              : (subfolders.length == 2
-                                                  ? 156
-                                                  : 210),
-                                        ),
-                                        child: ListView.builder(
-                                          physics: const BouncingScrollPhysics(),
-                                          padding: const EdgeInsets.fromLTRB(
-                                              12, 6, 12, 4),
-                                          itemCount: subfolders.length,
-                                          itemBuilder: (context, index) =>
-                                              _buildSubfolderCard(
-                                            context: context,
-                                            music: music,
-                                            sub: subfolders[index],
-                                            accent: accent,
-                                          ),
-                                        ),
-                                      ),
-                                    Expanded(
-                                      child: PowerampMorphList(
-                                        tracks: visibleTracks,
-                                        zoomLevel: music.zoomLevel,
-                                        currentTrackPath:
-                                            music.currentTrack?.path,
-                                        onZoomLevelChanged: music.setZoomLevel,
-                                        onPinchingChanged: (pinching) {
-                                          if (_isPinching != pinching) {
-                                            setState(
-                                                () => _isPinching = pinching);
-                                          }
-                                        },
-                                        onTrackTap: (index) {
-                                          FocusManager.instance.primaryFocus
-                                              ?.unfocus();
-                                          music.playTracks(visibleTracks,
-                                              startIndex: index);
-                                        },
-                                        onTrackLongPress: (track) {
-                                          HapticFeedback.mediumImpact();
-                                          AddToPlaylistSheet.show(
-                                              context, track);
-                                        },
-                                        menuBuilder: (track,
-                                                {double iconSize = 22}) =>
-                                            TrackPopupMenu(
-                                          track: track,
-                                          iconSize: iconSize,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
+                          : (subfolders.isEmpty &&
+                                  visibleTracks.isNotEmpty &&
+                                  !_isMultiSelect)
+                              ? PowerampMorphList(
+                                  tracks: visibleTracks,
+                                  zoomLevel: music.zoomLevel,
+                                  currentTrackPath: music.currentTrack?.path,
+                                  onZoomLevelChanged: music.setZoomLevel,
+                                  onPinchingChanged: (pinching) {
+                                    if (_isPinching != pinching) {
+                                      setState(() => _isPinching = pinching);
+                                    }
+                                  },
+                                  onTrackTap: (index) {
+                                    FocusManager.instance.primaryFocus
+                                        ?.unfocus();
+                                    music.playTracks(visibleTracks,
+                                        startIndex: index);
+                                  },
+                                  onTrackLongPress: (track) {
+                                    HapticFeedback.mediumImpact();
+                                    AddToPlaylistSheet.show(context, track);
+                                  },
+                                  menuBuilder: (track,
+                                          {double iconSize = 22}) =>
+                                      TrackPopupMenu(
+                                    track: track,
+                                    iconSize: iconSize,
+                                  ),
                                 )
                               : ListView.builder(
                                   physics: const BouncingScrollPhysics(
