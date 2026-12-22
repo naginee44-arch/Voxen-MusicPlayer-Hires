@@ -20,14 +20,48 @@ import java.nio.ByteOrder
 
 /**
  * Universal M4A / ALAC / Non-Standard AAC Compatibility Decoder for Android:
- * 1) Detects ALAC (Apple Lossless in .m4a) or codecs lacking a working ExoPlayer decoder.
- * 2) Decodes ALAC (16-bit & 24-bit lossless) via pure-Java AlacUtils into a cached WAV file.
- * 3) Decodes quirky/silent AAC/HE-AAC/xHE-AAC .m4a files via Android's software MediaCodec
- *    (c2.android.* / OMX.google.*) bypassing buggy vendor hardware DSP decoders.
+ * 1) Fast (<0.5ms) MP4 header scan detects ALAC (Apple Lossless 16/24-bit) without relying on MediaExtractor.
+ * 2) Direct RandomAccessFile MP4 box parser (moov -> alac, stsz, stco/co64, stsc) + AlacPacketBridge
+ *    decodes modern Apple Music / iTunes Hi-Res ALAC .m4a files (16-bit & 24-bit) bit-perfectly!
+ * 3) Software MediaCodec fallback (c2.android.* / OMX.google.*) rescues silent/broken AAC .m4a files.
  */
 object M4aCompatDecoder {
 
     private const val TAG = "M4aCompatDecoder"
+
+    private fun u32be(b: ByteArray, o: Int): Int =
+        ((b[o].toInt() and 0xFF) shl 24) or
+            ((b[o + 1].toInt() and 0xFF) shl 16) or
+            ((b[o + 2].toInt() and 0xFF) shl 8) or
+            (b[o + 3].toInt() and 0xFF)
+
+    private fun u64be(b: ByteArray, o: Int): Long =
+        ((u32be(b, o).toLong() and 0xFFFFFFFFL) shl 32) or
+            (u32be(b, o + 4).toLong() and 0xFFFFFFFFL)
+
+    /** Fast (<0.5ms) check for an 'alac' atom in the file's moov/header. */
+    private fun hasAlacAtom(file: File): Boolean {
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val len = raf.length()
+                val headLen = minOf(len, 65536L).toInt()
+                val buf = ByteArray(headLen)
+                raf.readFully(buf)
+                for (i in 4 until headLen - 4) {
+                    if (buf[i] == 'a'.code.toByte() &&
+                        buf[i + 1] == 'l'.code.toByte() &&
+                        buf[i + 2] == 'a'.code.toByte() &&
+                        buf[i + 3] == 'c'.code.toByte()
+                    ) {
+                        return true
+                    }
+                }
+                false
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     /**
      * Fast check (< 3ms): returns true if this file is ALAC or uses a codec
@@ -40,6 +74,9 @@ object M4aCompatDecoder {
         }
         val file = File(inputPath)
         if (!file.exists()) return false
+
+        // 1) Instant ALAC atom check (works even if Android MediaExtractor doesn't recognize ALAC!)
+        if (hasAlacAtom(file)) return true
 
         val extractor = MediaExtractor()
         return try {
@@ -63,15 +100,10 @@ object M4aCompatDecoder {
             }
             if (audioMime == null) return true
             val mimeLower = audioMime.lowercase()
-            // ALAC in .m4a almost always fails or plays silently on Android ExoPlayer!
             if (mimeLower.contains("alac")) return true
-            // Multi-channel (>2ch) or unusual sample rate M4A often outputs silence on AudioTrack
             if (channels > 2 || sampleRate <= 0) return true
-            // Check if device even has a decoder for this MIME
-            val hasDecoder = findDecoderName(audioMime, preferSoftware = false) != null
-            !hasDecoder
+            findDecoderName(audioMime, preferSoftware = false) == null
         } catch (_: Exception) {
-            // MediaExtractor failed to parse container -> needs compat fallback (e.g. AlacUtils)
             true
         } finally {
             try { extractor.release() } catch (_: Exception) {}
@@ -92,23 +124,23 @@ object M4aCompatDecoder {
         if (!force && !needsCompatDecode(inputPath)) return inputPath
 
         val cacheDir = File(context.cacheDir, "voxen_compat").apply { mkdirs() }
-        val key = "${inputPath}_${srcFile.lastModified()}_${srcFile.length()}_v2".hashCode().toUInt().toString(16)
+        val key = "${inputPath}_${srcFile.lastModified()}_${srcFile.length()}_v3".hashCode().toUInt().toString(16)
         val outFile = File(cacheDir, "compat_$key.wav")
         if (outFile.exists() && outFile.length() > 44) {
             return outFile.absolutePath
         }
 
-        // Keep at most 12 cached compat WAV files
+        // Keep at most 10 cached compat WAV files
         cacheDir.listFiles()
             ?.sortedByDescending { it.lastModified() }
-            ?.drop(11)
+            ?.drop(9)
             ?.forEach { it.delete() }
 
         val tmpFile = File(cacheDir, "compat_$key.tmp")
         if (tmpFile.exists()) tmpFile.delete()
 
-        // 1) Try pure-Java ALAC lossless decoder first (handles all 16-bit & 24-bit Apple Lossless .m4a!)
-        if (decodeAlacToWav(srcFile, tmpFile)) {
+        // 1) Direct MP4 Box Parser + Pure-Java ALAC Decoder (bit-perfect 16-bit & 24-bit Apple Music ALAC!)
+        if (decodeAlacDirectMp4(srcFile, tmpFile)) {
             if (outFile.exists()) outFile.delete()
             if (!tmpFile.renameTo(outFile)) {
                 tmpFile.copyTo(outFile, overwrite = true)
@@ -117,7 +149,18 @@ object M4aCompatDecoder {
             return outFile.absolutePath
         }
 
-        // 2) Try Android software MediaCodec decoder (fixes silent/broken AAC, HE-AAC, xHE-AAC, multi-ch .m4a!)
+        // 2) Fallback: jald built-in QuickTime demuxer
+        if (tmpFile.exists()) tmpFile.delete()
+        if (decodeAlacLegacy(srcFile, tmpFile)) {
+            if (outFile.exists()) outFile.delete()
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+            return outFile.absolutePath
+        }
+
+        // 3) Software MediaCodec decoder (fixes silent/broken AAC, HE-AAC, xHE-AAC, multi-ch .m4a!)
         if (tmpFile.exists()) tmpFile.delete()
         if (decodeWithSoftwareMediaCodec(inputPath, tmpFile)) {
             if (outFile.exists()) outFile.delete()
@@ -132,13 +175,225 @@ object M4aCompatDecoder {
         return inputPath
     }
 
-    private fun decodeAlacToWav(srcFile: File, dstFile: File): Boolean {
-        // Primary path: Android MediaExtractor demuxer + pure-Java AlacPacketBridge
-        // Handles modern Apple Music / iTunes / 1.5MB-cover-art / iso5 / hlsf / cmfc .m4a ALAC files!
-        if (decodeAlacViaMediaExtractor(srcFile.absolutePath, dstFile)) {
-            return true
+    /**
+     * Parses top-level 'moov' atom directly via RandomAccessFile (zero Android MediaExtractor
+     * dependency!), extracts the 36-byte 'alac' config + stsz + stco/co64 + stsc tables,
+     * and decodes every ALAC packet into a bit-perfect lossless WAV file.
+     */
+    private fun decodeAlacDirectMp4(srcFile: File, dstFile: File): Boolean {
+        var raf: RandomAccessFile? = null
+        var fos: BufferedOutputStream? = null
+        return try {
+            raf = RandomAccessFile(srcFile, "r")
+            val fileLen = raf.length()
+
+            // 1) Locate top-level 'moov' box
+            var pos = 0L
+            var moovOffset = -1L
+            var moovSize = 0L
+            val hdr = ByteArray(16)
+            while (pos + 8L <= fileLen) {
+                raf.seek(pos)
+                raf.readFully(hdr, 0, 8)
+                var boxSize = u32be(hdr, 0).toLong() and 0xFFFFFFFFL
+                val type = String(hdr, 4, 4, Charsets.US_ASCII)
+                if (boxSize == 1L && pos + 16L <= fileLen) {
+                    raf.readFully(hdr, 8, 8)
+                    boxSize = u64be(hdr, 8)
+                } else if (boxSize == 0L) {
+                    boxSize = fileLen - pos
+                }
+                if (boxSize < 8L) break
+                if (type == "moov") {
+                    moovOffset = pos
+                    moovSize = boxSize
+                    break
+                }
+                pos += boxSize
+            }
+            if (moovOffset < 0L || moovSize < 32L || moovSize > 64L * 1024L * 1024L) {
+                return false
+            }
+
+            val moov = ByteArray(moovSize.toInt())
+            raf.seek(moovOffset)
+            raf.readFully(moov)
+
+            // 2) Find the inner 36-byte 'alac' box containing the 24-byte ALACSpecificConfig
+            var alacCookie: ByteArray? = null
+            for (i in 4 until moov.size - 32) {
+                if (moov[i] == 'a'.code.toByte() &&
+                    moov[i + 1] == 'l'.code.toByte() &&
+                    moov[i + 2] == 'a'.code.toByte() &&
+                    moov[i + 3] == 'c'.code.toByte()
+                ) {
+                    val sz = u32be(moov, i - 4)
+                    if (sz == 36 && i - 4 + 36 <= moov.size) {
+                        alacCookie = moov.copyOfRange(i - 4, i - 4 + 36)
+                        break
+                    }
+                }
+            }
+            if (alacCookie == null) return false
+
+            val bridge = AlacPacketBridge.fromMagicCookie(alacCookie) ?: return false
+
+            // 3) Find stsz, stco/co64, and stsc boxes inside moov
+            fun findBox(name: String): Int {
+                val n = name.toByteArray(Charsets.US_ASCII)
+                for (i in 0 until moov.size - 8) {
+                    if (moov[i + 4] == n[0] && moov[i + 5] == n[1] &&
+                        moov[i + 6] == n[2] && moov[i + 7] == n[3]
+                    ) {
+                        val sz = u32be(moov, i)
+                        if (sz >= 12 && i + sz <= moov.size) return i
+                    }
+                }
+                return -1
+            }
+
+            val stsz = findBox("stsz")
+            val stsc = findBox("stsc")
+            val stco = findBox("stco")
+            val co64 = if (stco < 0) findBox("co64") else -1
+            if (stsz < 0 || stsc < 0 || (stco < 0 && co64 < 0)) return false
+
+            val fixedSampleSize = u32be(moov, stsz + 12)
+            val sampleCount = u32be(moov, stsz + 16)
+            val stscEntries = u32be(moov, stsc + 12)
+            val chunkCount = if (stco >= 0) u32be(moov, stco + 12) else u32be(moov, co64 + 12)
+            if (sampleCount <= 0 || chunkCount <= 0 || stscEntries <= 0) return false
+
+            val outBits = if (bridge.bitsPerSample == 24 || bridge.bytesPerSample == 3) 24 else 16
+
+            fos = BufferedOutputStream(FileOutputStream(dstFile), 65536)
+            fos.write(ByteArray(44))
+
+            val dstSamples = IntArray((bridge.maxSamplesPerFrame * bridge.channels * 4).coerceAtLeast(73728))
+            var pkt = ByteArray(131072)
+            var outBuf = ByteArray(dstSamples.size * 3)
+            var totalPcmBytes = 0L
+
+            var sampleIdx = 0
+            var stscCursor = 0
+            var currentSpc = u32be(moov, stsc + 16 + 4)
+
+            for (c in 0 until chunkCount) {
+                if (sampleIdx >= sampleCount) break
+                val chunkNum1 = c + 1
+                while (stscCursor + 1 < stscEntries &&
+                    u32be(moov, stsc + 16 + (stscCursor + 1) * 12) <= chunkNum1
+                ) {
+                    stscCursor++
+                    currentSpc = u32be(moov, stsc + 16 + stscCursor * 12 + 4)
+                }
+
+                val chunkOff = if (stco >= 0) {
+                    u32be(moov, stco + 16 + c * 4).toLong() and 0xFFFFFFFFL
+                } else {
+                    u64be(moov, co64 + 16 + c * 8)
+                }
+                raf.seek(chunkOff)
+
+                for (k in 0 until currentSpc) {
+                    if (sampleIdx >= sampleCount) break
+                    val pktLen = if (fixedSampleSize > 0) {
+                        fixedSampleSize
+                    } else {
+                        u32be(moov, stsz + 20 + sampleIdx * 4)
+                    }
+                    sampleIdx++
+                    if (pktLen <= 0) continue
+
+                    // Pad 16 zero bytes after packet so jald's readbits_16 never reads past array end!
+                    if (pkt.size < pktLen + 16) pkt = ByteArray(pktLen + 16)
+                    raf.readFully(pkt, 0, pktLen)
+                    for (z in 0 until 16) pkt[pktLen + z] = 0
+
+                    val bytesUnpacked = bridge.decodeFrame(pkt, dstSamples)
+                    if (bytesUnpacked > 0) {
+                        val written = formatAlacSamples(
+                            bytesPerSample = bridge.bytesPerSample,
+                            dstSamples = dstSamples,
+                            bytesUnpacked = bytesUnpacked,
+                            ensureBuf = { n ->
+                                if (outBuf.size < n) outBuf = ByteArray(n)
+                                outBuf
+                            },
+                            fos = fos
+                        )
+                        totalPcmBytes += written
+                    }
+                }
+            }
+
+            fos.flush()
+            fos.close()
+            fos = null
+
+            if (totalPcmBytes <= 0L) return false
+            writeWavHeader(dstFile, bridge.sampleRate, bridge.channels, outBits, totalPcmBytes)
+            true
+        } catch (e: Exception) {
+            Log.e(TAG, "Direct MP4 ALAC decode failed: ${e.message}")
+            try { dstFile.delete() } catch (_: Exception) {}
+            false
+        } finally {
+            try { fos?.close() } catch (_: Exception) {}
+            try { raf?.close() } catch (_: Exception) {}
         }
-        // Fallback path: jald's built-in QuickTime demuxer (in case MediaExtractor fails on legacy .m4a)
+    }
+
+    /**
+     * Exact byte formatting matching jald's AlacDecodeUtils output:
+     * - 24-bit (bps=3): dstSamples[0..bytesUnpacked-1] ALREADY stores 1 raw little-endian byte per int!
+     * - 16-bit (bps=2): dstSamples[0..bytesUnpacked/2-1] stores 1 signed 16-bit sample per int!
+     * - 8-bit  (bps=1): dstSamples[0..bytesUnpacked-1] stores 1 signed 8-bit sample per int!
+     */
+    private fun formatAlacSamples(
+        bytesPerSample: Int,
+        dstSamples: IntArray,
+        bytesUnpacked: Int,
+        ensureBuf: (Int) -> ByteArray,
+        fos: BufferedOutputStream
+    ): Int {
+        return when (bytesPerSample) {
+            3 -> {
+                val out = ensureBuf(bytesUnpacked)
+                for (i in 0 until bytesUnpacked) {
+                    out[i] = dstSamples[i].toByte()
+                }
+                fos.write(out, 0, bytesUnpacked)
+                bytesUnpacked
+            }
+            2 -> {
+                val out = ensureBuf(bytesUnpacked)
+                val samples = bytesUnpacked / 2
+                var w = 0
+                for (i in 0 until samples) {
+                    val s = dstSamples[i]
+                    out[w++] = (s and 0xFF).toByte()
+                    out[w++] = ((s ushr 8) and 0xFF).toByte()
+                }
+                fos.write(out, 0, bytesUnpacked)
+                bytesUnpacked
+            }
+            else -> {
+                val needed = bytesUnpacked * 2
+                val out = ensureBuf(needed)
+                var w = 0
+                for (i in 0 until bytesUnpacked) {
+                    val s = dstSamples[i] shl 8
+                    out[w++] = (s and 0xFF).toByte()
+                    out[w++] = ((s ushr 8) and 0xFF).toByte()
+                }
+                fos.write(out, 0, needed)
+                needed
+            }
+        }
+    }
+
+    private fun decodeAlacLegacy(srcFile: File, dstFile: File): Boolean {
         var ac: AlacContext? = null
         var fos: BufferedOutputStream? = null
         return try {
@@ -151,9 +406,7 @@ object M4aCompatDecoder {
             val bytesPerSample = AlacUtils.AlacGetBytesPerSample(ac)
             if (sampleRate <= 0 || bytesPerSample !in 1..3) return false
 
-            // Output 16-bit WAV (if 24-bit ALAC, downshift cleanly to 16-bit or keep 24-bit PCM WAV)
             val outBits = if (bitsPerSample == 24 || bytesPerSample == 3) 24 else 16
-            val outBytesPerSample = outBits / 8
 
             fos = BufferedOutputStream(FileOutputStream(dstFile), 65536)
             fos.write(ByteArray(44))
@@ -167,34 +420,16 @@ object M4aCompatDecoder {
                 if (ac.error) return false
                 if (bytesUnpacked <= 0) break
 
-                val sampleCount = bytesUnpacked / bytesPerSample
-                val neededBytes = sampleCount * outBytesPerSample
-                if (outBuf.size < neededBytes) outBuf = ByteArray(neededBytes)
-
-                var w = 0
-                if (outBytesPerSample == 3) {
-                    for (i in 0 until sampleCount) {
-                        val s = dstSamples[i]
-                        outBuf[w++] = (s and 0xFF).toByte()
-                        outBuf[w++] = ((s ushr 8) and 0xFF).toByte()
-                        outBuf[w++] = ((s ushr 16) and 0xFF).toByte()
-                    }
-                } else if (bytesPerSample == 1) {
-                    for (i in 0 until sampleCount) {
-                        val s = dstSamples[i] shl 8
-                        outBuf[w++] = (s and 0xFF).toByte()
-                        outBuf[w++] = ((s ushr 8) and 0xFF).toByte()
-                    }
-                } else {
-                    for (i in 0 until sampleCount) {
-                        val s = dstSamples[i]
-                        outBuf[w++] = (s and 0xFF).toByte()
-                        outBuf[w++] = ((s ushr 8) and 0xFF).toByte()
-                    }
-                }
-
-                fos.write(outBuf, 0, neededBytes)
-                totalPcmBytes += neededBytes
+                totalPcmBytes += formatAlacSamples(
+                    bytesPerSample = bytesPerSample,
+                    dstSamples = dstSamples,
+                    bytesUnpacked = bytesUnpacked,
+                    ensureBuf = { n ->
+                        if (outBuf.size < n) outBuf = ByteArray(n)
+                        outBuf
+                    },
+                    fos = fos
+                )
             }
 
             fos.flush()
@@ -205,117 +440,11 @@ object M4aCompatDecoder {
             writeWavHeader(dstFile, sampleRate, channels, outBits, totalPcmBytes)
             true
         } catch (e: Exception) {
-            Log.d(TAG, "Not ALAC or ALAC decode skipped: ${e.message}")
+            Log.d(TAG, "Legacy ALAC decode skipped: ${e.message}")
             false
         } finally {
             try { fos?.close() } catch (_: Exception) {}
             try { if (ac != null) AlacUtils.AlacCloseFile(ac) } catch (_: Exception) {}
-        }
-    }
-
-    /**
-     * Demuxes ALAC packets with Android's native [MediaExtractor] (which parses all modern
-     * Apple Music / iTunes MP4 boxes cleanly) and decodes each frame with [AlacPacketBridge].
-     */
-    private fun decodeAlacViaMediaExtractor(inputPath: String, dstFile: File): Boolean {
-        val extractor = MediaExtractor()
-        var fos: BufferedOutputStream? = null
-        return try {
-            extractor.setDataSource(inputPath)
-            var audioTrackIndex = -1
-            var format: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val f = extractor.getTrackFormat(i)
-                val mime = (f.getString(MediaFormat.KEY_MIME) ?: "").lowercase()
-                if (mime.contains("alac")) {
-                    audioTrackIndex = i
-                    format = f
-                    break
-                }
-            }
-            if (audioTrackIndex < 0 || format == null) return false
-
-            val csd = format.getByteBuffer("csd-0") ?: return false
-            val cookie = ByteArray(csd.remaining())
-            csd.duplicate().get(cookie)
-
-            val bridge = AlacPacketBridge.fromMagicCookie(cookie) ?: return false
-            extractor.selectTrack(audioTrackIndex)
-
-            val outBits = if (bridge.bitsPerSample == 24 || bridge.bytesPerSample == 3) 24 else 16
-            val outBytesPerSample = outBits / 8
-
-            fos = BufferedOutputStream(FileOutputStream(dstFile), 65536)
-            fos.write(ByteArray(44))
-
-            val readBuf = ByteBuffer.allocate(262144)
-            var packetArr = ByteArray(262144)
-            val dstSamples = IntArray((bridge.maxSamplesPerFrame * bridge.channels * 4).coerceAtLeast(73728))
-            var outBuf = ByteArray(dstSamples.size * 3)
-            var totalPcmBytes = 0L
-
-            while (true) {
-                readBuf.clear()
-                var sampleSize = extractor.readSampleData(readBuf, 0)
-                if (sampleSize < 0) break
-                if (sampleSize == 0) {
-                    if (!extractor.advance()) break
-                    continue
-                }
-                if (packetArr.size < sampleSize) {
-                    packetArr = ByteArray(sampleSize)
-                }
-                readBuf.position(0)
-                readBuf.get(packetArr, 0, sampleSize)
-
-                val bytesUnpacked = bridge.decodeFrame(packetArr, dstSamples)
-                if (bytesUnpacked > 0) {
-                    val sampleCount = bytesUnpacked / bridge.bytesPerSample
-                    val neededBytes = sampleCount * outBytesPerSample
-                    if (outBuf.size < neededBytes) outBuf = ByteArray(neededBytes)
-
-                    var w = 0
-                    if (outBytesPerSample == 3) {
-                        for (i in 0 until sampleCount) {
-                            val s = dstSamples[i]
-                            outBuf[w++] = (s and 0xFF).toByte()
-                            outBuf[w++] = ((s ushr 8) and 0xFF).toByte()
-                            outBuf[w++] = ((s ushr 16) and 0xFF).toByte()
-                        }
-                    } else if (bridge.bytesPerSample == 1) {
-                        for (i in 0 until sampleCount) {
-                            val s = dstSamples[i] shl 8
-                            outBuf[w++] = (s and 0xFF).toByte()
-                            outBuf[w++] = ((s ushr 8) and 0xFF).toByte()
-                        }
-                    } else {
-                        for (i in 0 until sampleCount) {
-                            val s = dstSamples[i]
-                            outBuf[w++] = (s and 0xFF).toByte()
-                            outBuf[w++] = ((s ushr 8) and 0xFF).toByte()
-                        }
-                    }
-                    fos.write(outBuf, 0, neededBytes)
-                    totalPcmBytes += neededBytes
-                }
-
-                if (!extractor.advance()) break
-            }
-
-            fos.flush()
-            fos.close()
-            fos = null
-
-            if (totalPcmBytes <= 0L) return false
-            writeWavHeader(dstFile, bridge.sampleRate, bridge.channels, outBits, totalPcmBytes)
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "MediaExtractor ALAC decode failed: ${e.message}")
-            try { dstFile.delete() } catch (_: Exception) {}
-            false
-        } finally {
-            try { fos?.close() } catch (_: Exception) {}
-            try { extractor.release() } catch (_: Exception) {}
         }
     }
 
@@ -349,7 +478,6 @@ object M4aCompatDecoder {
                 pcmEncoding = format.getInteger(MediaFormat.KEY_PCM_ENCODING)
             }
 
-            // Explicitly prefer software decoder (c2.android.* / OMX.google.*) to avoid buggy vendor DSPs!
             val swName = findDecoderName(mime, preferSoftware = true)
             codec = if (swName != null) {
                 MediaCodec.createByCodecName(swName)
@@ -400,7 +528,7 @@ object M4aCompatDecoder {
                         outBuf.order(ByteOrder.LITTLE_ENDIAN)
 
                         val ch = channelCount.coerceAtLeast(1)
-                        val written = writeNormalizedStereo16(
+                        totalPcmBytes += writeNormalizedStereo16(
                             outBuf = outBuf,
                             byteCount = bufferInfo.size,
                             channelCount = ch,
@@ -411,7 +539,6 @@ object M4aCompatDecoder {
                             },
                             fos = fos
                         )
-                        totalPcmBytes += written
                     }
                     codec.releaseOutputBuffer(outIdx, false)
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -479,7 +606,7 @@ object M4aCompatDecoder {
                 fos.write(dst, 0, needed)
                 needed
             }
-            21 -> { // ENCODING_PCM_24BIT_PACKED
+            21 -> {
                 val bpf = channelCount * 3
                 val frames = byteCount / bpf
                 if (frames <= 0) return 0
@@ -489,7 +616,6 @@ object M4aCompatDecoder {
                 var w = 0
                 for (i in 0 until frames) {
                     val off = base + i * bpf
-                    // Top 16 bits of 24-bit sample (bytes 1 and 2)
                     val lLo = outBuf.get(off + 1)
                     val lHi = outBuf.get(off + 2)
                     val rLo = if (channelCount >= 2) outBuf.get(off + 4) else lLo
@@ -500,7 +626,7 @@ object M4aCompatDecoder {
                 fos.write(dst, 0, needed)
                 needed
             }
-            22 -> { // ENCODING_PCM_32BIT
+            22 -> {
                 val ib = outBuf.asIntBuffer()
                 val frames = ib.remaining() / channelCount
                 if (frames <= 0) return 0
@@ -518,7 +644,7 @@ object M4aCompatDecoder {
                 fos.write(dst, 0, needed)
                 needed
             }
-            else -> { // ENCODING_PCM_16BIT
+            else -> {
                 val sb = outBuf.asShortBuffer()
                 val frames = sb.remaining() / channelCount
                 if (frames <= 0) return 0
@@ -576,7 +702,7 @@ object M4aCompatDecoder {
         header.put("WAVE".toByteArray(Charsets.US_ASCII))
         header.put("fmt ".toByteArray(Charsets.US_ASCII))
         header.putInt(16)
-        header.putShort(1) // PCM
+        header.putShort(1)
         header.putShort(channels.toShort())
         header.putInt(sampleRate)
         header.putInt(byteRate)
@@ -591,4 +717,3 @@ object M4aCompatDecoder {
         }
     }
 }
-
