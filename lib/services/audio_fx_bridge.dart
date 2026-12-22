@@ -164,6 +164,24 @@ class AudioFxBridge {
     } catch (_) {}
   }
 
+  /// Resolves ALAC / non-standard M4A files to a cached playable lossless WAV
+  /// when Android's ExoPlayer lacks a working decoder or outputs silence.
+  /// Returns [filePath] unchanged in <3ms for standard playable files.
+  Future<String> resolvePlayableAudio(
+    String filePath, {
+    bool force = false,
+  }) async {
+    if (!_isAndroid) return filePath;
+    try {
+      final res = await _channel.invokeMethod<String>('resolvePlayableAudio', {
+        'filePath': filePath,
+        'force': force,
+      });
+      if (res != null && res.isNotEmpty) return res;
+    } catch (_) {}
+    return filePath;
+  }
+
   /// Updates the native Android Status Bar, Lock Screen & Home Widget player.
   Future<void> updateMediaNotification({
     required String title,

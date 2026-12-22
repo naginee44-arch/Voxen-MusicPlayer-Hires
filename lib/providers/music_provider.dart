@@ -195,6 +195,16 @@ class MusicProvider extends ChangeNotifier {
   StreamSubscription<PlayerState>? _stateSub;
   StreamSubscription<int?>? _indexSub;
   StreamSubscription<int?>? _sessionSub;
+  StreamSubscription<PlaybackEvent>? _eventSub;
+  final Set<String> _compatAttemptedPaths = {};
+  final Map<String, String> _compatResolvedCache = {};
+
+  bool _isPotentiallyCompatFormat(String path) {
+    final lower = path.toLowerCase();
+    return lower.endsWith('.m4a') ||
+        lower.endsWith('.mp4') ||
+        lower.endsWith('.aac');
+  }
 
   bool get _isAndroid => !kIsWeb && Platform.isAndroid;
 
@@ -1866,8 +1876,22 @@ class MusicProvider extends ChangeNotifier {
     _stateSub?.cancel();
     _indexSub?.cancel();
     _sessionSub?.cancel();
+    _eventSub?.cancel();
 
     final p = _player;
+
+    _eventSub = p.playbackEventStream.listen(
+      (_) {},
+      onError: (Object e, StackTrace _) {
+        debugPrint('ExoPlayer playback error: $e');
+        final track = currentTrack;
+        if (track != null &&
+            _isAndroid &&
+            !_compatAttemptedPaths.contains(track.path)) {
+          unawaited(_tryPlayCompatFallback(track, _playRequestId));
+        }
+      },
+    );
 
     // Update ValueNotifiers directly without triggering global notifyListeners()
     _posSub = p.positionStream.listen((pos) {
@@ -2769,6 +2793,38 @@ class MusicProvider extends ChangeNotifier {
     unawaited(_syncNativeMediaNotification());
   }
 
+  Future<bool> _tryPlayCompatFallback(Track track, int requestId) async {
+    if (!_isAndroid) return false;
+    if (_compatAttemptedPaths.contains(track.path)) return false;
+    _compatAttemptedPaths.add(track.path);
+    try {
+      final resolved = await _audioFxBridge.resolvePlayableAudio(
+        track.path,
+        force: true,
+      );
+      if (requestId != _playRequestId || currentTrack?.path != track.path) {
+        return false;
+      }
+      if (resolved == track.path) return false;
+      _compatResolvedCache[track.path] = resolved;
+      _activeDeckHasFullQueue = false;
+      await _player.setVolume(1.0);
+      await _player.setFilePath(resolved, initialPosition: Duration.zero);
+      await _player.setSpeed(_playbackSpeed);
+      if (_isAndroid) await _player.setPitch(_playbackPitch);
+      await _player.setLoopMode(_loopMode);
+      unawaited(_applyAllDspSettings());
+      await _startPlaybackAndSync(requestId);
+      if (requestId == _playRequestId && _needsHqPitch) {
+        _scheduleHqPitchRender(immediate: true);
+      }
+      return true;
+    } catch (e) {
+      debugPrint('Compat fallback playback error: $e');
+      return false;
+    }
+  }
+
   Future<void> playTracks(List<Track> tracks, {int startIndex = 0}) async {
     if (tracks.isEmpty) return;
     final int requestId = ++_playRequestId;
@@ -2776,9 +2832,11 @@ class MusicProvider extends ChangeNotifier {
     if (requestId != _playRequestId) return;
 
     final int targetIndex = startIndex.clamp(0, tracks.length - 1);
+    final Track targetTrack = tracks[targetIndex];
     final bool sameQueue = _isSameQueue(tracks);
     final bool canFastSeek = _activeDeckHasFullQueue &&
         sameQueue &&
+        !_isPotentiallyCompatFormat(targetTrack.path) &&
         _player.processingState != ProcessingState.idle &&
         _player.audioSources.length == tracks.length;
 
@@ -2802,6 +2860,30 @@ class MusicProvider extends ChangeNotifier {
     unawaited(_loadLyricsForCurrentTrack());
 
     try {
+      // Proactive ALAC / quirky M4A compatibility check (<3ms for normal AAC!)
+      if (_isAndroid && _isPotentiallyCompatFormat(targetTrack.path)) {
+        final cached = _compatResolvedCache[targetTrack.path];
+        final resolved = cached ??
+            await _audioFxBridge.resolvePlayableAudio(targetTrack.path);
+        if (requestId != _playRequestId) return;
+        if (resolved != targetTrack.path) {
+          _compatResolvedCache[targetTrack.path] = resolved;
+          _activeDeckHasFullQueue = false;
+          await _standbyPlayer.stop();
+          await _player.setVolume(1.0);
+          await _player.setFilePath(resolved, initialPosition: Duration.zero);
+          if (requestId != _playRequestId) return;
+          await _player.setSpeed(_playbackSpeed);
+          await _player.setPitch(_playbackPitch);
+          await _player.setLoopMode(_loopMode);
+          unawaited(_applyAllDspSettings());
+          await _startPlaybackAndSync(requestId);
+          if (requestId == _playRequestId && _needsHqPitch) {
+            _scheduleHqPitchRender(immediate: true);
+          }
+          return;
+        }
+      }
       if (canFastSeek) {
         var fastSeekSucceeded = false;
         _queueUpdateDepth++;
@@ -2871,6 +2953,9 @@ class MusicProvider extends ChangeNotifier {
       }
     } catch (e) {
       debugPrint('Playback error: $e');
+      if (requestId == _playRequestId) {
+        await _tryPlayCompatFallback(targetTrack, requestId);
+      }
     }
   }
 
@@ -2955,7 +3040,9 @@ class MusicProvider extends ChangeNotifier {
     if (targetIdx < 0 || targetIdx >= _queue.length) return;
     final int requestId = ++_playRequestId;
     final bool shouldPlay = autoPlay ?? _isPlaying;
+    final track = _queue[targetIdx];
     if (_activeDeckHasFullQueue &&
+        !_isPotentiallyCompatFormat(track.path) &&
         _player.processingState != ProcessingState.idle) {
       await _player.setVolume(1.0);
       await _player.seek(Duration.zero, index: targetIdx);
@@ -2968,8 +3055,7 @@ class MusicProvider extends ChangeNotifier {
       }
       return;
     }
-    // Active deck is currently in single-track crossfade mode -> load target cleanly
-    final track = _queue[targetIdx];
+    // Single-track / compat-checked load
     _currentIndex = targetIdx;
     _abPointA = null;
     _abPointB = null;
@@ -2986,8 +3072,19 @@ class MusicProvider extends ChangeNotifier {
     notifyListeners();
     unawaited(_loadLyricsForCurrentTrack());
     try {
+      String playPath = track.path;
+      if (_isAndroid && _isPotentiallyCompatFormat(track.path)) {
+        final cached = _compatResolvedCache[track.path];
+        playPath = cached ??
+            await _audioFxBridge.resolvePlayableAudio(track.path);
+        if (requestId != _playRequestId) return;
+        if (playPath != track.path) {
+          _compatResolvedCache[track.path] = playPath;
+          _activeDeckHasFullQueue = false;
+        }
+      }
       await _player.setVolume(1.0);
-      await _player.setFilePath(track.path);
+      await _player.setFilePath(playPath);
       if (requestId != _playRequestId) return;
       await _player.setSpeed(_playbackSpeed);
       if (_isAndroid) {
@@ -3005,6 +3102,9 @@ class MusicProvider extends ChangeNotifier {
       }
     } catch (e) {
       debugPrint('Jump track error: $e');
+      if (requestId == _playRequestId) {
+        await _tryPlayCompatFallback(track, requestId);
+      }
     }
   }
 

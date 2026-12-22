@@ -55,4 +55,5 @@ flutter {
 
 dependencies {
     implementation("androidx.media:media:1.7.0")
+    implementation("com.tianscar.javasound:javasound-alac:0.2.3")
 }

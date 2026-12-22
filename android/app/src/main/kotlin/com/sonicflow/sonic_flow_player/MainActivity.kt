@@ -274,6 +274,24 @@ class MainActivity : FlutterActivity() {
                     StudioPitchProcessor.cancelActive()
                     result.success(true)
                 }
+                "resolvePlayableAudio" -> {
+                    val filePath = call.argument<String>("filePath")
+                    val force = call.argument<Boolean>("force") ?: false
+                    if (filePath.isNullOrEmpty()) {
+                        result.success(filePath)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        val resolved = M4aCompatDecoder.resolvePlayablePath(
+                            context = applicationContext,
+                            inputPath = filePath,
+                            force = force
+                        )
+                        mainHandler.post {
+                            result.success(resolved)
+                        }
+                    }.start()
+                }
                 "updateMediaNotification" -> {
                     val title = call.argument<String>("title") ?: "Voxen MusicPlayer-Hires"
                     val artist = call.argument<String>("artist") ?: ""

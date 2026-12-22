@@ -10,6 +10,7 @@ import '../theme/app_theme.dart';
 import '../widgets/add_to_playlist_sheet.dart';
 import '../widgets/dnd_status_badge.dart';
 import '../widgets/mini_player.dart';
+import '../widgets/poweramp_morph_list.dart';
 import '../widgets/skin_scaffold.dart';
 import '../widgets/track_artwork.dart';
 import '../widgets/track_popup_menu.dart';
@@ -62,6 +63,8 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
   String _searchQuery = '';
   Offset? _swipePointerDown;
   bool _isSwipingBack = false;
+  bool _isPinching = false;
+  final Set<int> _activePointers = {};
   final ValueNotifier<double> _swipeBackXNotifier = ValueNotifier(0.0);
   bool _isMultiSelect = false;
   final Set<String> _selectedPaths = {};
@@ -601,6 +604,24 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
                           ],
                         ),
                       ),
+                      const Spacer(),
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'ปรับขนาดรายการเพลง (ซูม 2 นิ้วได้)',
+                        icon: Icon(
+                          music.zoomLevel.index >= 5
+                              ? Icons.grid_view_rounded
+                              : Icons.view_agenda_outlined,
+                          size: 19,
+                          color: accent,
+                        ),
+                        onPressed: () {
+                          final levels = SongListZoomLevel.values;
+                          final next =
+                              levels[(music.zoomLevel.index + 1) % levels.length];
+                          music.setZoomLevel(next);
+                        },
+                      ),
                     ],
                   ),
                 ),
@@ -608,11 +629,24 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
                 child: Listener(
                   behavior: HitTestBehavior.translucent,
                   onPointerDown: (e) {
+                    _activePointers.add(e.pointer);
+                    if (_activePointers.length >= 2) {
+                      _swipePointerDown = null;
+                      _isSwipingBack = false;
+                      if (_swipeBackXNotifier.value != 0) {
+                        _swipeBackXNotifier.value = 0;
+                      }
+                      return;
+                    }
                     _swipePointerDown = e.position;
                     _isSwipingBack = false;
                   },
                   onPointerMove: (e) {
-                    if (_swipePointerDown == null) return;
+                    if (_activePointers.length >= 2 ||
+                        _isPinching ||
+                        _swipePointerDown == null) {
+                      return;
+                    }
                     final dx = e.position.dx - _swipePointerDown!.dx;
                     final dy = e.position.dy - _swipePointerDown!.dy;
                     if (!_isSwipingBack && dx > 12 && dx > dy.abs() * 1.35) {
@@ -623,7 +657,8 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
                       _swipeBackXNotifier.value = dx.clamp(0.0, 160.0);
                     }
                   },
-                  onPointerUp: (_) {
+                  onPointerUp: (e) {
+                    _activePointers.remove(e.pointer);
                     final dragX = _swipeBackXNotifier.value;
                     final wasSwiping = _isSwipingBack;
                     _swipePointerDown = null;
@@ -640,7 +675,8 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
                       }
                     }
                   },
-                  onPointerCancel: (_) {
+                  onPointerCancel: (e) {
+                    _activePointers.remove(e.pointer);
                     _swipePointerDown = null;
                     _isSwipingBack = false;
                     if (_swipeBackXNotifier.value != 0) {
@@ -708,231 +744,201 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
                                     color: AppTheme.textSecondary),
                               ),
                             )
-                          : ListView.builder(
-                                physics: const BouncingScrollPhysics(
-                                  parent: AlwaysScrollableScrollPhysics(),
-                                ),
-                                padding:
-                                    const EdgeInsets.fromLTRB(12, 6, 12, 20),
-                                itemCount:
-                                    subfolders.length + visibleTracks.length,
-                                itemBuilder: (context, index) {
-                                  if (index < subfolders.length) {
-                                    final sub = subfolders[index];
-                                    final isHidden =
-                                        music.isSubfolderHidden(sub.fullPath);
-                                    return Opacity(
-                                      opacity: isHidden ? 0.55 : 1.0,
-                                      child: Card(
-                                        margin:
-                                            const EdgeInsets.only(bottom: 8),
-                                        child: ListTile(
-                                          contentPadding:
-                                              const EdgeInsets.symmetric(
-                                                  horizontal: 12, vertical: 4),
-                                          leading: Container(
-                                            width: 46,
-                                            height: 46,
-                                            decoration: BoxDecoration(
-                                              color: (isHidden
-                                                      ? AppTheme.textSecondary
-                                                      : accent)
-                                                  .withValues(alpha: 0.14),
-                                              borderRadius:
-                                                  BorderRadius.circular(12),
-                                            ),
-                                            child: Icon(
-                                              isHidden
-                                                  ? Icons.folder_off_outlined
-                                                  : Icons.folder_rounded,
-                                              color: isHidden
-                                                  ? AppTheme.textSecondary
-                                                  : accent,
-                                              size: 26,
-                                            ),
+                          : (visibleTracks.isNotEmpty && !_isMultiSelect)
+                              ? Column(
+                                  children: [
+                                    if (subfolders.isNotEmpty)
+                                      ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          maxHeight: subfolders.length == 1
+                                              ? 82
+                                              : (subfolders.length == 2
+                                                  ? 156
+                                                  : 210),
+                                        ),
+                                        child: ListView.builder(
+                                          physics: const BouncingScrollPhysics(),
+                                          padding: const EdgeInsets.fromLTRB(
+                                              12, 6, 12, 4),
+                                          itemCount: subfolders.length,
+                                          itemBuilder: (context, index) =>
+                                              _buildSubfolderCard(
+                                            context: context,
+                                            music: music,
+                                            sub: subfolders[index],
+                                            accent: accent,
                                           ),
-                                          title: Text(
-                                            sub.name,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                                fontWeight: FontWeight.w700),
-                                          ),
-                                          subtitle: Text(
-                                            isHidden
-                                                ? 'ปิดซ่อนอยู่ (${sub.trackCount} เพลง)'
-                                                : (sub.subfolderCount > 0
-                                                    ? '${sub.subfolderCount} โฟลเดอร์ย่อย • ${sub.trackCount} เพลง'
-                                                    : '${sub.trackCount} เพลง'),
-                                            style: const TextStyle(
-                                              fontSize: 12,
-                                              color: AppTheme.textSecondary,
-                                            ),
-                                          ),
-                                          trailing: Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Switch(
-                                                value: !isHidden,
-                                                activeThumbColor: accent,
-                                                onChanged: (visible) async {
-                                                  await music
-                                                      .toggleSubfolderVisibility(
-                                                    sub.fullPath,
-                                                    visible,
-                                                  );
-                                                  if (!visible &&
-                                                      context.mounted) {
-                                                    ScaffoldMessenger.of(
-                                                            context)
-                                                        .showSnackBar(
-                                                      SnackBar(
-                                                        content: Text(
-                                                            'ปิดซ่อนโฟลเดอร์ "${sub.name}" แล้ว'),
-                                                        action: SnackBarAction(
-                                                          label: 'เลิกทำ',
-                                                          onPressed: () {
-                                                            music
-                                                                .toggleSubfolderVisibility(
-                                                              sub.fullPath,
-                                                              true,
-                                                            );
-                                                          },
-                                                        ),
-                                                      ),
-                                                    );
-                                                  }
-                                                },
-                                              ),
-                                              const Icon(
-                                                  Icons.chevron_right_rounded),
-                                            ],
-                                          ),
-                                          onTap: () {
-                                            _searchCtrl.clear();
-                                            setState(() {
-                                              _searchQuery = '';
-                                              _currentPath = sub.fullPath;
-                                            });
-                                          },
                                         ),
                                       ),
-                                    );
-                                  }
-
-                                  final trackIndex = index - subfolders.length;
-                                  final track = visibleTracks[trackIndex];
-                                  final isPlayingThis =
-                                      music.currentTrack?.path == track.path;
-                                  final isChecked =
-                                      _selectedPaths.contains(track.path);
-
-                                  return Container(
-                                    color: (_isMultiSelect && isChecked)
-                                        ? accent.withValues(alpha: 0.12)
-                                        : Colors.transparent,
-                                    child: ListTile(
-                                      contentPadding: EdgeInsets.only(
-                                        left: _isMultiSelect ? 0 : 6,
-                                        right: 6,
-                                        top: 2,
-                                        bottom: 2,
-                                      ),
-                                      leading: _isMultiSelect
-                                          ? Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                Checkbox(
-                                                  value: isChecked,
-                                                  activeColor: accent,
-                                                  checkColor: Colors.black,
-                                                  onChanged: (_) {
-                                                    setState(() {
-                                                      if (isChecked) {
-                                                        _selectedPaths
-                                                            .remove(track.path);
-                                                      } else {
-                                                        _selectedPaths
-                                                            .add(track.path);
-                                                      }
-                                                    });
-                                                  },
-                                                ),
-                                                TrackArtwork(
-                                                    track: track,
-                                                    size: 44,
-                                                    borderRadius: 10),
-                                              ],
-                                            )
-                                          : TrackArtwork(
-                                              track: track,
-                                              size: 48,
-                                              borderRadius: 10),
-                                      title: Row(
-                                        children: [
-                                          Expanded(
-                                            child: Text(
-                                              track.title,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                color: isPlayingThis
-                                                    ? accent
-                                                    : AppTheme.textPrimary,
-                                                fontWeight: isPlayingThis
-                                                    ? FontWeight.w700
-                                                    : FontWeight.w500,
-                                              ),
-                                            ),
-                                          ),
-                                          if (track.showNewBadge) ...[
-                                            const SizedBox(width: 6),
-                                            const NewTrackBadge(compact: true),
-                                          ],
-                                        ],
-                                      ),
-                                      subtitle: Row(
-                                        children: [
-                                          FormatBadge(track: track),
-                                          const SizedBox(width: 6),
-                                          Expanded(
-                                            child: Text(
-                                              track.artist,
-                                              maxLines: 1,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: const TextStyle(
-                                                fontSize: 12,
-                                                color: AppTheme.textSecondary,
-                                              ),
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      trailing: _isMultiSelect
-                                          ? null
-                                          : TrackPopupMenu(track: track),
-                                      onTap: () {
-                                        if (_isMultiSelect) {
-                                          setState(() {
-                                            if (isChecked) {
-                                              _selectedPaths.remove(track.path);
-                                            } else {
-                                              _selectedPaths.add(track.path);
-                                            }
-                                          });
-                                        } else {
+                                    Expanded(
+                                      child: PowerampMorphList(
+                                        tracks: visibleTracks,
+                                        zoomLevel: music.zoomLevel,
+                                        currentTrackPath:
+                                            music.currentTrack?.path,
+                                        onZoomLevelChanged: music.setZoomLevel,
+                                        onPinchingChanged: (pinching) {
+                                          if (_isPinching != pinching) {
+                                            setState(
+                                                () => _isPinching = pinching);
+                                          }
+                                        },
+                                        onTrackTap: (index) {
+                                          FocusManager.instance.primaryFocus
+                                              ?.unfocus();
                                           music.playTracks(visibleTracks,
-                                              startIndex: trackIndex);
-                                        }
-                                      },
-                                      onLongPress: () {
-                                        HapticFeedback.mediumImpact();
-                                        AddToPlaylistSheet.show(context, track);
-                                      },
+                                              startIndex: index);
+                                        },
+                                        onTrackLongPress: (track) {
+                                          HapticFeedback.mediumImpact();
+                                          AddToPlaylistSheet.show(
+                                              context, track);
+                                        },
+                                        menuBuilder: (track,
+                                                {double iconSize = 22}) =>
+                                            TrackPopupMenu(
+                                          track: track,
+                                          iconSize: iconSize,
+                                        ),
+                                      ),
                                     ),
-                                  );
-                                },
-                              ),
+                                  ],
+                                )
+                              : ListView.builder(
+                                  physics: const BouncingScrollPhysics(
+                                    parent: AlwaysScrollableScrollPhysics(),
+                                  ),
+                                  padding:
+                                      const EdgeInsets.fromLTRB(12, 6, 12, 20),
+                                  itemCount:
+                                      subfolders.length + visibleTracks.length,
+                                  itemBuilder: (context, index) {
+                                    if (index < subfolders.length) {
+                                      return _buildSubfolderCard(
+                                        context: context,
+                                        music: music,
+                                        sub: subfolders[index],
+                                        accent: accent,
+                                      );
+                                    }
+
+                                    final trackIndex =
+                                        index - subfolders.length;
+                                    final track = visibleTracks[trackIndex];
+                                    final isPlayingThis =
+                                        music.currentTrack?.path == track.path;
+                                    final isChecked =
+                                        _selectedPaths.contains(track.path);
+
+                                    return Container(
+                                      color: (_isMultiSelect && isChecked)
+                                          ? accent.withValues(alpha: 0.12)
+                                          : Colors.transparent,
+                                      child: ListTile(
+                                        contentPadding: EdgeInsets.only(
+                                          left: _isMultiSelect ? 0 : 6,
+                                          right: 6,
+                                          top: 2,
+                                          bottom: 2,
+                                        ),
+                                        leading: _isMultiSelect
+                                            ? Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Checkbox(
+                                                    value: isChecked,
+                                                    activeColor: accent,
+                                                    checkColor: Colors.black,
+                                                    onChanged: (_) {
+                                                      setState(() {
+                                                        if (isChecked) {
+                                                          _selectedPaths.remove(
+                                                              track.path);
+                                                        } else {
+                                                          _selectedPaths
+                                                              .add(track.path);
+                                                        }
+                                                      });
+                                                    },
+                                                  ),
+                                                  TrackArtwork(
+                                                      track: track,
+                                                      size: 44,
+                                                      borderRadius: 10),
+                                                ],
+                                              )
+                                            : TrackArtwork(
+                                                track: track,
+                                                size: 48,
+                                                borderRadius: 10),
+                                        title: Row(
+                                          children: [
+                                            Expanded(
+                                              child: Text(
+                                                track.title,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  color: isPlayingThis
+                                                      ? accent
+                                                      : AppTheme.textPrimary,
+                                                  fontWeight: isPlayingThis
+                                                      ? FontWeight.w700
+                                                      : FontWeight.w500,
+                                                ),
+                                              ),
+                                            ),
+                                            if (track.showNewBadge) ...[
+                                              const SizedBox(width: 6),
+                                              const NewTrackBadge(
+                                                  compact: true),
+                                            ],
+                                          ],
+                                        ),
+                                        subtitle: Row(
+                                          children: [
+                                            FormatBadge(track: track),
+                                            const SizedBox(width: 6),
+                                            Expanded(
+                                              child: Text(
+                                                track.artist,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: const TextStyle(
+                                                  fontSize: 12,
+                                                  color: AppTheme.textSecondary,
+                                                ),
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                        trailing: _isMultiSelect
+                                            ? null
+                                            : TrackPopupMenu(track: track),
+                                        onTap: () {
+                                          if (_isMultiSelect) {
+                                            setState(() {
+                                              if (isChecked) {
+                                                _selectedPaths
+                                                    .remove(track.path);
+                                              } else {
+                                                _selectedPaths.add(track.path);
+                                              }
+                                            });
+                                          } else {
+                                            music.playTracks(visibleTracks,
+                                                startIndex: trackIndex);
+                                          }
+                                        },
+                                        onLongPress: () {
+                                          HapticFeedback.mediumImpact();
+                                          AddToPlaylistSheet.show(
+                                              context, track);
+                                        },
+                                      ),
+                                    );
+                                  },
+                                ),
                     ),
                   ),
                 ),
@@ -940,6 +946,95 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
               const MiniPlayer(),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSubfolderCard({
+    required BuildContext context,
+    required MusicProvider music,
+    required _SubfolderInfo sub,
+    required Color accent,
+  }) {
+    final isHidden = music.isSubfolderHidden(sub.fullPath);
+    return Opacity(
+      opacity: isHidden ? 0.55 : 1.0,
+      child: Card(
+        margin: const EdgeInsets.only(bottom: 8),
+        child: ListTile(
+          contentPadding:
+              const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          leading: Container(
+            width: 46,
+            height: 46,
+            decoration: BoxDecoration(
+              color: (isHidden ? AppTheme.textSecondary : accent)
+                  .withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(
+              isHidden ? Icons.folder_off_outlined : Icons.folder_rounded,
+              color: isHidden ? AppTheme.textSecondary : accent,
+              size: 26,
+            ),
+          ),
+          title: Text(
+            sub.name,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+          subtitle: Text(
+            isHidden
+                ? 'ปิดซ่อนอยู่ (${sub.trackCount} เพลง)'
+                : (sub.subfolderCount > 0
+                    ? '${sub.subfolderCount} โฟลเดอร์ย่อย • ${sub.trackCount} เพลง'
+                    : '${sub.trackCount} เพลง'),
+            style: const TextStyle(
+              fontSize: 12,
+              color: AppTheme.textSecondary,
+            ),
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Switch(
+                value: !isHidden,
+                activeThumbColor: accent,
+                onChanged: (visible) async {
+                  await music.toggleSubfolderVisibility(
+                    sub.fullPath,
+                    visible,
+                  );
+                  if (!visible && context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text('ปิดซ่อนโฟลเดอร์ "${sub.name}" แล้ว'),
+                        action: SnackBarAction(
+                          label: 'เลิกทำ',
+                          onPressed: () {
+                            music.toggleSubfolderVisibility(
+                              sub.fullPath,
+                              true,
+                            );
+                          },
+                        ),
+                      ),
+                    );
+                  }
+                },
+              ),
+              const Icon(Icons.chevron_right_rounded),
+            ],
+          ),
+          onTap: () {
+            _searchCtrl.clear();
+            setState(() {
+              _searchQuery = '';
+              _currentPath = sub.fullPath;
+            });
+          },
         ),
       ),
     );
