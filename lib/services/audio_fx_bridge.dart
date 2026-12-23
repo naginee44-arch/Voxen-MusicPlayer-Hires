@@ -182,6 +182,18 @@ class AudioFxBridge {
     return filePath;
   }
 
+  /// Silently pre-decodes an upcoming ALAC .m4a in the background at lowest priority.
+  Future<String> prewarmPlayableAudio(String filePath) async {
+    if (!_isAndroid) return filePath;
+    try {
+      final res = await _channel.invokeMethod<String>('prewarmPlayableAudio', {
+        'filePath': filePath,
+      });
+      if (res != null && res.isNotEmpty) return res;
+    } catch (_) {}
+    return filePath;
+  }
+
   /// Updates the native Android Status Bar, Lock Screen & Home Widget player.
   Future<void> updateMediaNotification({
     required String title,

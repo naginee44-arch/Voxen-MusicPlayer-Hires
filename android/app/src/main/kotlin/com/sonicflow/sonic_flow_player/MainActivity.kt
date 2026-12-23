@@ -282,11 +282,35 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     Thread {
-                        val resolved = M4aCompatDecoder.resolvePlayablePath(
-                            context = applicationContext,
-                            inputPath = filePath,
-                            force = force
-                        )
+                        val resolved = try {
+                            M4aCompatDecoder.resolvePlayablePath(
+                                context = applicationContext,
+                                inputPath = filePath,
+                                force = force
+                            )
+                        } catch (_: Throwable) {
+                            filePath
+                        }
+                        mainHandler.post {
+                            result.success(resolved)
+                        }
+                    }.start()
+                }
+                "prewarmPlayableAudio" -> {
+                    val filePath = call.argument<String>("filePath")
+                    if (filePath.isNullOrEmpty()) {
+                        result.success(filePath)
+                        return@setMethodCallHandler
+                    }
+                    Thread {
+                        val resolved = try {
+                            M4aCompatDecoder.prewarmIfNeeded(
+                                context = applicationContext,
+                                inputPath = filePath
+                            )
+                        } catch (_: Throwable) {
+                            filePath
+                        }
                         mainHandler.post {
                             result.success(resolved)
                         }

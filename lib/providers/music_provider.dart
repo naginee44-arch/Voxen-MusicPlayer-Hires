@@ -199,10 +199,33 @@ class MusicProvider extends ChangeNotifier {
   final Set<String> _compatAttemptedPaths = {};
   final Map<String, String> _compatResolvedCache = {};
   final Set<String> _knownNativePlayablePaths = {};
+  bool _isHandlingTrackCompletion = false;
+  Timer? _prewarmTimer;
 
   bool _isPotentiallyCompatFormat(String path) {
     if (_knownNativePlayablePaths.contains(path)) return false;
     return path.toLowerCase().endsWith('.m4a');
+  }
+
+  void _schedulePrewarmNextCompatTrack() {
+    _prewarmTimer?.cancel();
+    _prewarmTimer = null;
+    if (!_isAndroid) return;
+    final upcoming = nextTrack;
+    if (upcoming == null || !_isPotentiallyCompatFormat(upcoming.path)) return;
+    final existing = _compatResolvedCache[upcoming.path];
+    if (existing != null && File(existing).existsSync()) return;
+    final targetPath = upcoming.path;
+    _prewarmTimer = Timer(const Duration(milliseconds: 1500), () async {
+      try {
+        final resolved = await _audioFxBridge.prewarmPlayableAudio(targetPath);
+        if (resolved == targetPath) {
+          _knownNativePlayablePaths.add(targetPath);
+        } else {
+          _compatResolvedCache[targetPath] = resolved;
+        }
+      } catch (_) {}
+    });
   }
 
   bool get _isAndroid => !kIsWeb && Platform.isAndroid;
@@ -1969,8 +1992,9 @@ class MusicProvider extends ChangeNotifier {
         notifyListeners();
         _syncNativeMediaNotification();
       }
-      // Handle natural track completion when active deck is in single-track crossfade mode
+      // Handle natural track completion when active deck is in single-track / compat mode
       if (!_activeDeckHasFullQueue &&
+          !_isHandlingTrackCompletion &&
           state.processingState == ProcessingState.completed) {
         if (_sleepAfterCurrentTrack) {
           _sleepAfterCurrentTrack = false;
@@ -1979,15 +2003,32 @@ class MusicProvider extends ChangeNotifier {
           return;
         }
         if (_loopMode == LoopMode.one) {
-          p.seek(Duration.zero);
-          p.play();
+          _isHandlingTrackCompletion = true;
+          unawaited(Future<void>(() async {
+            try {
+              await p.seek(Duration.zero);
+              await p.play();
+            } catch (_) {} finally {
+              await Future<void>.delayed(const Duration(milliseconds: 250));
+              _isHandlingTrackCompletion = false;
+            }
+          }));
         } else {
           final nextIdx = nextQueueIndex;
           final atEnd = _loopMode == LoopMode.off &&
               !_shuffleEnabled &&
               _currentIndex >= _queue.length - 1;
           if (nextIdx != null && !atEnd) {
-            _jumpToQueueIndex(nextIdx, autoPlay: true);
+            _isHandlingTrackCompletion = true;
+            unawaited(Future<void>(() async {
+              try {
+                await _jumpToQueueIndex(nextIdx, autoPlay: true);
+              } catch (e) {
+                debugPrint('Completion advance error: $e');
+              } finally {
+                _isHandlingTrackCompletion = false;
+              }
+            }));
           }
         }
       }
@@ -2793,6 +2834,7 @@ class MusicProvider extends ChangeNotifier {
       notifyListeners();
     }
     unawaited(_syncNativeMediaNotification());
+    _schedulePrewarmNextCompatTrack();
   }
 
   Future<bool> _tryPlayCompatFallback(Track track, int requestId) async {

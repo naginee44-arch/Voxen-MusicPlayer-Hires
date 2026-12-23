@@ -34,6 +34,7 @@ object M4aCompatDecoder {
 
     private const val TAG = "M4aCompatDecoder"
     private val activeJobId = AtomicInteger(0)
+    private val prewarmJobId = AtomicInteger(0)
 
     private fun u32be(b: ByteArray, o: Int): Int =
         ((b[o].toInt() and 0xFF) shl 24) or
@@ -102,6 +103,51 @@ object M4aCompatDecoder {
     }
 
     /**
+     * Silently pre-decodes an ALAC .m4a file in the background so the next track starts in 0ms!
+     * Uses its own [prewarmJobId] so it NEVER cancels an active user-triggered playback decode.
+     */
+    fun prewarmIfNeeded(context: Context, inputPath: String): String {
+        return try {
+            val srcFile = File(inputPath)
+            if (!srcFile.exists() || !needsCompatDecode(inputPath)) return inputPath
+
+            val cacheDir = File(context.cacheDir, "voxen_compat").apply { mkdirs() }
+            val key = "${inputPath}_${srcFile.lastModified()}_${srcFile.length()}_v4".hashCode().toUInt().toString(16)
+            val outFile = File(cacheDir, "compat_$key.wav")
+            if (outFile.exists() && outFile.length() > 44) {
+                return outFile.absolutePath
+            }
+
+            val pJob = prewarmJobId.incrementAndGet()
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_LOWEST)
+            } catch (_: Throwable) {}
+
+            val tmpFile = File(cacheDir, "prewarm_${key}_${pJob}.tmp")
+            if (tmpFile.exists()) tmpFile.delete()
+
+            if (decodeAlacDirectMp4(srcFile, tmpFile, pJob, prewarmJobId)) {
+                if (prewarmJobId.get() == pJob) {
+                    if (!outFile.exists()) {
+                        if (!tmpFile.renameTo(outFile)) {
+                            tmpFile.copyTo(outFile, overwrite = true)
+                            tmpFile.delete()
+                        }
+                    } else {
+                        tmpFile.delete()
+                    }
+                    return outFile.absolutePath
+                }
+            }
+            try { tmpFile.delete() } catch (_: Throwable) {}
+            inputPath
+        } catch (t: Throwable) {
+            Log.e(TAG, "Prewarm failed safely: ${t.message}")
+            inputPath
+        }
+    }
+
+    /**
      * If [force] is false, returns [inputPath] in <0.2ms for all normal AAC .m4a files.
      * For ALAC .m4a (or when [force] is true after an ExoPlayer error), decodes on a
      * low-priority background thread with cancellation into a cached 16-bit WAV file.
@@ -111,71 +157,42 @@ object M4aCompatDecoder {
         inputPath: String,
         force: Boolean = false
     ): String {
-        val srcFile = File(inputPath)
-        if (!srcFile.exists()) return inputPath
-        if (!force && !needsCompatDecode(inputPath)) return inputPath
+        return try {
+            val srcFile = File(inputPath)
+            if (!srcFile.exists()) return inputPath
+            if (!force && !needsCompatDecode(inputPath)) return inputPath
 
-        val cacheDir = File(context.cacheDir, "voxen_compat").apply { mkdirs() }
-        val key = "${inputPath}_${srcFile.lastModified()}_${srcFile.length()}_v4".hashCode().toUInt().toString(16)
-        val outFile = File(cacheDir, "compat_$key.wav")
-        if (outFile.exists() && outFile.length() > 44) {
-            return outFile.absolutePath
-        }
-
-        val jobId = activeJobId.incrementAndGet()
-        try {
-            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
-        } catch (_: Exception) {}
-
-        // Keep at most 10 cached compat WAV files
-        cacheDir.listFiles()
-            ?.sortedByDescending { it.lastModified() }
-            ?.drop(9)
-            ?.forEach { it.delete() }
-
-        val tmpFile = File(cacheDir, "compat_${key}_${jobId}.tmp")
-        if (tmpFile.exists()) tmpFile.delete()
-
-        // 1) Direct MP4 Box Parser + Pure-Java ALAC Decoder
-        if (decodeAlacDirectMp4(srcFile, tmpFile, jobId)) {
-            if (activeJobId.get() != jobId) {
-                try { tmpFile.delete() } catch (_: Exception) {}
-                return inputPath
+            val cacheDir = File(context.cacheDir, "voxen_compat").apply { mkdirs() }
+            val key = "${inputPath}_${srcFile.lastModified()}_${srcFile.length()}_v4".hashCode().toUInt().toString(16)
+            val outFile = File(cacheDir, "compat_$key.wav")
+            if (outFile.exists() && outFile.length() > 44) {
+                // Touch lastModified so LRU keeps actively played files alive
+                try { outFile.setLastModified(System.currentTimeMillis()) } catch (_: Throwable) {}
+                return outFile.absolutePath
             }
-            if (outFile.exists()) outFile.delete()
-            if (!tmpFile.renameTo(outFile)) {
-                tmpFile.copyTo(outFile, overwrite = true)
-                tmpFile.delete()
-            }
-            return outFile.absolutePath
-        }
 
-        if (activeJobId.get() != jobId) {
-            try { tmpFile.delete() } catch (_: Exception) {}
-            return inputPath
-        }
+            val jobId = activeJobId.incrementAndGet()
+            // Cancel any background prewarm so it doesn't compete for CPU/I/O
+            prewarmJobId.incrementAndGet()
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            } catch (_: Throwable) {}
 
-        // 2) Fallback: jald legacy QuickTime demuxer
-        if (tmpFile.exists()) tmpFile.delete()
-        if (decodeAlacLegacy(srcFile, tmpFile, jobId)) {
-            if (activeJobId.get() != jobId) {
-                try { tmpFile.delete() } catch (_: Exception) {}
-                return inputPath
-            }
-            if (outFile.exists()) outFile.delete()
-            if (!tmpFile.renameTo(outFile)) {
-                tmpFile.copyTo(outFile, overwrite = true)
-                tmpFile.delete()
-            }
-            return outFile.absolutePath
-        }
+            // Keep up to 16 cached compat WAV files; never delete files touched in the last 3 minutes
+            val now = System.currentTimeMillis()
+            cacheDir.listFiles()
+                ?.filter { it.name.endsWith(".wav") && (now - it.lastModified()) > 180_000L }
+                ?.sortedByDescending { it.lastModified() }
+                ?.drop(15)
+                ?.forEach { try { it.delete() } catch (_: Throwable) {} }
 
-        // 3) Software MediaCodec decoder (only reached if ALAC decode didn't apply / force=true)
-        if (force && activeJobId.get() == jobId) {
+            val tmpFile = File(cacheDir, "compat_${key}_${jobId}.tmp")
             if (tmpFile.exists()) tmpFile.delete()
-            if (decodeWithSoftwareMediaCodec(inputPath, tmpFile, jobId)) {
+
+            // 1) Direct MP4 Box Parser + Pure-Java ALAC Decoder
+            if (decodeAlacDirectMp4(srcFile, tmpFile, jobId, activeJobId)) {
                 if (activeJobId.get() != jobId) {
-                    try { tmpFile.delete() } catch (_: Exception) {}
+                    try { tmpFile.delete() } catch (_: Throwable) {}
                     return inputPath
                 }
                 if (outFile.exists()) outFile.delete()
@@ -185,13 +202,58 @@ object M4aCompatDecoder {
                 }
                 return outFile.absolutePath
             }
-        }
 
-        try { tmpFile.delete() } catch (_: Exception) {}
-        return inputPath
+            if (activeJobId.get() != jobId) {
+                try { tmpFile.delete() } catch (_: Throwable) {}
+                return inputPath
+            }
+
+            // 2) Fallback: jald legacy QuickTime demuxer
+            if (tmpFile.exists()) tmpFile.delete()
+            if (decodeAlacLegacy(srcFile, tmpFile, jobId)) {
+                if (activeJobId.get() != jobId) {
+                    try { tmpFile.delete() } catch (_: Throwable) {}
+                    return inputPath
+                }
+                if (outFile.exists()) outFile.delete()
+                if (!tmpFile.renameTo(outFile)) {
+                    tmpFile.copyTo(outFile, overwrite = true)
+                    tmpFile.delete()
+                }
+                return outFile.absolutePath
+            }
+
+            // 3) Software MediaCodec decoder (only reached if ALAC decode didn't apply / force=true)
+            if (force && activeJobId.get() == jobId) {
+                if (tmpFile.exists()) tmpFile.delete()
+                if (decodeWithSoftwareMediaCodec(inputPath, tmpFile, jobId)) {
+                    if (activeJobId.get() != jobId) {
+                        try { tmpFile.delete() } catch (_: Throwable) {}
+                        return inputPath
+                    }
+                    if (outFile.exists()) outFile.delete()
+                    if (!tmpFile.renameTo(outFile)) {
+                        tmpFile.copyTo(outFile, overwrite = true)
+                        tmpFile.delete()
+                    }
+                    return outFile.absolutePath
+                }
+            }
+
+            try { tmpFile.delete() } catch (_: Throwable) {}
+            inputPath
+        } catch (t: Throwable) {
+            Log.e(TAG, "resolvePlayablePath caught Throwable: ${t.message}", t)
+            inputPath
+        }
     }
 
-    private fun decodeAlacDirectMp4(srcFile: File, dstFile: File, jobId: Int): Boolean {
+    private fun decodeAlacDirectMp4(
+        srcFile: File,
+        dstFile: File,
+        jobId: Int,
+        jobCounter: AtomicInteger
+    ): Boolean {
         var raf: RandomAccessFile? = null
         var fos: BufferedOutputStream? = null
         return try {
@@ -272,10 +334,11 @@ object M4aCompatDecoder {
             val chunkCount = if (stco >= 0) u32be(moov, stco + 12) else u32be(moov, co64 + 12)
             if (sampleCount <= 0 || chunkCount <= 0 || stscEntries <= 0) return false
 
-            fos = BufferedOutputStream(FileOutputStream(dstFile), 65536)
+            fos = BufferedOutputStream(FileOutputStream(dstFile), 262144)
             fos.write(ByteArray(44))
 
             val dstSamples = IntArray((bridge.maxSamplesPerFrame * bridge.channels * 4).coerceAtLeast(73728))
+            var chunkBuf = ByteArray(262144)
             var pkt = ByteArray(131072)
             var outBuf = ByteArray(dstSamples.size * 2)
             var totalPcmBytes = 0L
@@ -285,7 +348,7 @@ object M4aCompatDecoder {
             var currentSpc = u32be(moov, stsc + 16 + 4)
 
             for (c in 0 until chunkCount) {
-                if (activeJobId.get() != jobId) return false
+                if (jobCounter.get() != jobId) return false
                 if (sampleIdx >= sampleCount) break
                 val chunkNum1 = c + 1
                 while (stscCursor + 1 < stscEntries &&
@@ -300,21 +363,42 @@ object M4aCompatDecoder {
                 } else {
                     u64be(moov, co64 + 16 + c * 8)
                 }
-                raf.seek(chunkOff)
 
-                for (k in 0 until currentSpc) {
-                    if (activeJobId.get() != jobId) return false
-                    if (sampleIdx >= sampleCount) break
+                // Batch-read the ENTIRE chunk in 1 syscall instead of per-packet readFully()!
+                val countInChunk = minOf(currentSpc, sampleCount - sampleIdx)
+                var chunkBytes = 0
+                if (fixedSampleSize > 0) {
+                    chunkBytes = fixedSampleSize * countInChunk
+                } else {
+                    for (k in 0 until countInChunk) {
+                        val sz = u32be(moov, stsz + 20 + (sampleIdx + k) * 4)
+                        if (sz > 0) chunkBytes += sz
+                    }
+                }
+                if (chunkBytes <= 0 || chunkOff + chunkBytes > fileLen) {
+                    sampleIdx += countInChunk
+                    continue
+                }
+                if (chunkBuf.size < chunkBytes + 16) {
+                    chunkBuf = ByteArray(chunkBytes + 16)
+                }
+                raf.seek(chunkOff)
+                raf.readFully(chunkBuf, 0, chunkBytes)
+
+                var chunkPos = 0
+                for (k in 0 until countInChunk) {
+                    if (jobCounter.get() != jobId) return false
                     val pktLen = if (fixedSampleSize > 0) {
                         fixedSampleSize
                     } else {
                         u32be(moov, stsz + 20 + sampleIdx * 4)
                     }
                     sampleIdx++
-                    if (pktLen <= 0) continue
+                    if (pktLen <= 0 || chunkPos + pktLen > chunkBytes) continue
 
                     if (pkt.size < pktLen + 16) pkt = ByteArray(pktLen + 16)
-                    raf.readFully(pkt, 0, pktLen)
+                    System.arraycopy(chunkBuf, chunkPos, pkt, 0, pktLen)
+                    chunkPos += pktLen
                     for (z in 0 until 16) pkt[pktLen + z] = 0
 
                     val bytesUnpacked = bridge.decodeFrame(pkt, dstSamples)
@@ -341,13 +425,13 @@ object M4aCompatDecoder {
             // Always write clean 16-bit PCM WAV at native sample rate (zero AudioTrack/EQ stutter!)
             writeWavHeader(dstFile, bridge.sampleRate, bridge.channels, 16, totalPcmBytes)
             true
-        } catch (e: Exception) {
-            Log.e(TAG, "Direct MP4 ALAC decode failed: ${e.message}")
-            try { dstFile.delete() } catch (_: Exception) {}
+        } catch (t: Throwable) {
+            Log.e(TAG, "Direct MP4 ALAC decode failed: ${t.message}")
+            try { dstFile.delete() } catch (_: Throwable) {}
             false
         } finally {
-            try { fos?.close() } catch (_: Exception) {}
-            try { raf?.close() } catch (_: Exception) {}
+            try { fos?.close() } catch (_: Throwable) {}
+            try { raf?.close() } catch (_: Throwable) {}
         }
     }
 
