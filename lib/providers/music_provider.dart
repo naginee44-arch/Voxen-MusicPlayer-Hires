@@ -1142,6 +1142,50 @@ class MusicProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Fast targeted rescan of a single folder/subfolder without rescanning the entire library.
+  Future<({int added, int removed, int total})> rescanSubfolder(
+      String folderPath) async {
+    final normTarget = _normPath(folderPath);
+    final sep = Platform.pathSeparator;
+    bool isInTarget(Track t) {
+      final np = _normPath(t.path);
+      return np.startsWith('$normTarget$sep') || _normPath(t.folderPath) == normTarget;
+    }
+
+    await requestStoragePermissions();
+
+    final existingInTarget = _allTracks.where(isInTarget).toList();
+    final oldPaths = existingInTarget.map((t) => t.path).toSet();
+
+    final scanned = await _libraryService.scanFolders(
+      [FolderConfig(path: folderPath, enabled: true)],
+      _customCovers,
+      existingCache: existingInTarget,
+    );
+
+    final newPaths = scanned.map((t) => t.path).toSet();
+
+    final addedCount = newPaths.difference(oldPaths).length;
+    final removedCount = oldPaths.difference(newPaths).length;
+
+    final keptOutside = _allTracks.where((t) => !isInTarget(t)).toList();
+    final mergedByPath = <String, Track>{
+      for (final t in keptOutside) t.path: t,
+      for (final t in scanned) t.path: t,
+    };
+
+    _allTracks = mergedByPath.values.toList();
+    _invalidateLibraryCaches();
+    await _libraryService.saveCachedLibrary(_allTracks);
+    notifyListeners();
+
+    return (
+      added: addedCount,
+      removed: removedCount,
+      total: scanned.length,
+    );
+  }
+
   Future<void> setZoomLevel(SongListZoomLevel level) async {
     if (_zoomLevel == level) return;
     _zoomLevel = level;

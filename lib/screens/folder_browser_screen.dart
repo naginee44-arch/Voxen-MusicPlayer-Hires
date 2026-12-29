@@ -69,7 +69,31 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
   bool _isMultiSelect = false;
   final Set<String> _selectedPaths = {};
   bool _showHiddenSubfolders = false;
+  bool _isRefreshing = false;
   _FolderSortMode _sortMode = _FolderSortMode.newestFirst;
+
+  Future<void> _refreshCurrentFolder(MusicProvider music) async {
+    if (_isRefreshing) return;
+    setState(() => _isRefreshing = true);
+    try {
+      final res = await music.rescanSubfolder(_currentPath);
+      if (!mounted) return;
+      final parts = <String>[];
+      if (res.added > 0) parts.add('เพิ่มใหม่ ${res.added} เพลง');
+      if (res.removed > 0) parts.add('ลบออก ${res.removed} เพลง');
+      final summary = parts.isEmpty
+          ? 'รีเฟรชแล้ว • รายการเป็นปัจจุบัน (${res.total} เพลง)'
+          : 'รีเฟรชแล้ว • ${parts.join(', ')} (ทั้งหมด ${res.total} เพลง)';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(summary),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _isRefreshing = false);
+    }
+  }
 
   @override
   void initState() {
@@ -350,6 +374,22 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
             ),
             actions: [
               const DndStatusBadge(),
+              IconButton(
+                icon: _isRefreshing
+                    ? SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: accent,
+                        ),
+                      )
+                    : const Icon(Icons.refresh_rounded),
+                tooltip: 'รีเฟรชรายการในโฟลเดอร์นี้',
+                onPressed: _isRefreshing
+                    ? null
+                    : () => _refreshCurrentFolder(music),
+              ),
               if (hiddenInHereCount > 0 || _showHiddenSubfolders)
                 IconButton(
                   icon: Icon(
@@ -734,20 +774,34 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
                       );
                     },
                     child: RepaintBoundary(
-                      child: (subfolders.isEmpty && visibleTracks.isEmpty)
-                          ? Center(
-                              child: Text(
-                                q.isNotEmpty
-                                    ? 'ไม่พบโฟลเดอร์หรือเพลงที่ตรงกับคำค้นหา'
-                                    : 'ไม่พบเพลงในโฟลเดอร์นี้',
-                                style: const TextStyle(
-                                    color: AppTheme.textSecondary),
-                              ),
-                            )
-                          : (subfolders.isEmpty &&
-                                  visibleTracks.isNotEmpty &&
-                                  !_isMultiSelect)
-                              ? PowerampMorphList(
+                      child: RefreshIndicator(
+                        color: accent,
+                        onRefresh: () => _refreshCurrentFolder(music),
+                        child: (subfolders.isEmpty && visibleTracks.isEmpty)
+                            ? ListView(
+                                physics: const AlwaysScrollableScrollPhysics(
+                                  parent: BouncingScrollPhysics(),
+                                ),
+                                children: [
+                                  SizedBox(
+                                    height: MediaQuery.of(context).size.height *
+                                        0.5,
+                                    child: Center(
+                                      child: Text(
+                                        q.isNotEmpty
+                                            ? 'ไม่พบโฟลเดอร์หรือเพลงที่ตรงกับคำค้นหา'
+                                            : 'ไม่พบเพลงในโฟลเดอร์นี้',
+                                        style: const TextStyle(
+                                            color: AppTheme.textSecondary),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : (subfolders.isEmpty &&
+                                    visibleTracks.isNotEmpty &&
+                                    !_isMultiSelect)
+                                ? PowerampMorphList(
                                   tracks: visibleTracks,
                                   zoomLevel: music.zoomLevel,
                                   currentTrackPath: music.currentTrack?.path,
@@ -909,6 +963,7 @@ class _FolderBrowserScreenState extends State<FolderBrowserScreen> {
                                     );
                                   },
                                 ),
+                      ),
                     ),
                   ),
                 ),
